@@ -19,15 +19,16 @@ const env = {
   simIntervalMs: Math.max(1000, Number(process.env.SIM_INTERVAL_MS) || 3000),
   oversPerInnings: Math.min(20, Math.max(2, Number(process.env.OVERS_PER_INNINGS) || 10)),
   ai: {
-    provider: (process.env.AI_PROVIDER || "fallback").toLowerCase(), // "openai" | "gemini" | "fallback"
+    provider: (process.env.AI_PROVIDER || "fallback").toLowerCase(), // "gemini" | "openai" | "fallback"
     openaiApiKey: process.env.OPENAI_API_KEY || "",
     openaiModel: process.env.OPENAI_MODEL || "gpt-4o-mini",
     geminiApiKey: process.env.GEMINI_API_KEY || "",
-    geminiModel: process.env.GEMINI_MODEL || "gemini-2.0-flash",
-    timeoutMs: Number(process.env.AI_TIMEOUT_MS) || 6000,
+    geminiModel: process.env.GEMINI_MODEL || "gemini-flash-latest",
+    timeoutMs: Math.max(1000, Number(process.env.AI_TIMEOUT_MS) || 8000),
+    cooldownMs: Math.max(5000, Number(process.env.AI_COOLDOWN_MS) || 30000),
   },
   moderation: {
-    provider: (process.env.MODERATION_PROVIDER || "fallback").toLowerCase(), // "openai" | "fallback"
+    provider: (process.env.MODERATION_PROVIDER || "fallback").toLowerCase(), // "gemini" | "openai" | "fallback"
     openaiApiKey: process.env.OPENAI_API_KEY || "",
   },
   demoSeed: {

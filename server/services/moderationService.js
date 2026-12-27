@@ -1,7 +1,7 @@
 const env = require("../config/env");
 
-// Rule-based fallback moderation list covering abuse, slurs, harassment, and threats.
-// Designed to stay modular so an external AI moderation API can be enabled via env.
+// Rule-based moderation catches obvious abuse, slurs, harassment, threats, and spam
+// instantaneously without spending external AI quota.
 const BLOCKED_PATTERNS = [
   { pattern: /\b(idiot|moron|stupid|dumbass|loser|trash|scumbag)\b/i, category: "harassment" },
   { pattern: /\b(fuck|fucking|shit|bullshit|bitch|asshole|bastard|dickhead|cunt|slut|whore)\b/i, category: "profanity" },
@@ -12,23 +12,47 @@ const BLOCKED_PATTERNS = [
 
 class ModerationService {
   constructor(options = {}) {
-    this.provider = options.provider || env.moderation.provider;
-    this.openaiApiKey = options.openaiApiKey || env.moderation.openaiApiKey;
+    this.provider = String(options.provider ?? env.moderation.provider ?? "fallback").toLowerCase();
+    this.openaiApiKey = options.openaiApiKey ?? env.moderation.openaiApiKey;
+    this.aiProvider = options.aiProvider || null;
+    this.fetchImpl = options.fetchImpl || global.fetch;
   }
 
   async checkMessage(text) {
     const cleanText = String(text || "").trim();
 
+    // 1. Always run fast deterministic rules first (instant block, zero API quota spent).
+    const ruleResult = this._moderateWithRules(cleanText);
+    if (!ruleResult.allowed) {
+      return ruleResult;
+    }
+
+    // 2. Optional Gemini-based contextual moderation (fails safely back to rule result).
+    if (
+      this.provider === "gemini" &&
+      this.aiProvider &&
+      typeof this.aiProvider.isGeminiActive === "function" &&
+      this.aiProvider.isGeminiActive()
+    ) {
+      try {
+        const result = await this._moderateWithGemini(cleanText);
+        if (result) return result;
+      } catch (err) {
+        console.warn("[ModerationService] Gemini moderation unavailable, falling back:", err.message);
+      }
+    }
+
+    // 3. Optional OpenAI moderation adapter (kept intact).
     if (this.provider === "openai" && this.openaiApiKey) {
       try {
         const result = await this._moderateWithOpenAI(cleanText);
         if (result) return result;
       } catch (err) {
-        console.warn("[ModerationService] External provider failed, falling back:", err.message);
+        console.warn("[ModerationService] OpenAI moderation unavailable, falling back:", err.message);
       }
     }
 
-    return this._moderateWithRules(cleanText);
+    return ruleResult;
   }
 
   _moderateWithRules(text) {
@@ -64,12 +88,64 @@ class ModerationService {
     };
   }
 
+  async _moderateWithGemini(text) {
+    const systemPrompt =
+      'You are a strict chat safety classifier for a live cricket fan chat. Classify the user message and respond ONLY with a JSON object matching {"flagged": boolean, "category": string|null, "reason": string|null}. Flag harassment, hate speech, profanity, slurs, threats, personal attacks, or spam. Allow normal enthusiastic sports banter (e.g. "what a shot", "bad bowling", "come on team").';
+
+    const result = await this.aiProvider.generateText({
+      systemPrompt,
+      userPrompt: `MESSAGE: ${JSON.stringify(text)}`,
+      maxTokens: 90,
+      temperature: 0,
+      responseMimeType: "application/json",
+    });
+
+    if (!result || !result.text) return null;
+
+    let parsed;
+    try {
+      parsed = JSON.parse(result.text);
+    } catch {
+      console.warn("[ModerationService] Gemini returned non-JSON moderation output; using fallback.");
+      return null;
+    }
+
+    if (typeof parsed.flagged !== "boolean") {
+      return null;
+    }
+
+    if (parsed.flagged) {
+      const category = typeof parsed.category === "string" && parsed.category.trim()
+        ? parsed.category.trim()
+        : "policy_violation";
+      const reason =
+        typeof parsed.reason === "string" && parsed.reason.trim()
+          ? parsed.reason.trim()
+          : `Message blocked by AI moderation (${category}). Please keep fan chat respectful.`;
+      return {
+        allowed: false,
+        flagged: true,
+        category,
+        reason,
+        provider: `gemini-moderation`,
+      };
+    }
+
+    return {
+      allowed: true,
+      flagged: false,
+      category: null,
+      reason: null,
+      provider: "gemini-moderation",
+    };
+  }
+
   async _moderateWithOpenAI(text) {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), env.ai.timeoutMs);
 
     try {
-      const response = await fetch("https://api.openai.com/v1/moderations", {
+      const response = await this.fetchImpl("https://api.openai.com/v1/moderations", {
         method: "POST",
         headers: {
           "Content-Type": "application/json",

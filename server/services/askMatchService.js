@@ -40,7 +40,7 @@ class AskMatchService {
         const result = await this.aiProvider.generateText({
           systemPrompt,
           userPrompt: `MATCH FACTS:\n${JSON.stringify(factsContext)}\n\nQUESTION: ${trimmedQuestion}`,
-          maxTokens: 160,
+          maxTokens: 220,
           temperature: 0.1,
         });
         if (result && result.text) {

@@ -58,7 +58,10 @@ async function createKrikbuzzServer(options = {}) {
   // Initialize services
   const authService = new AuthService(userRepository);
   const aiProvider = new AIProvider(options.aiOptions);
-  const moderationService = new ModerationService(options.moderationOptions);
+  const moderationService = new ModerationService({
+    ...options.moderationOptions,
+    aiProvider,
+  });
   const predictionService = new PredictionService(predictionRepository, matchRepository);
   const chatService = new ChatService(chatRepository, matchRepository, moderationService);
   const commentaryService = new CommentaryService(commentaryRepository, aiProvider);

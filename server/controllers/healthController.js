@@ -13,6 +13,7 @@ function createHealthController({ wsServer, simulator, aiProvider }) {
           state: getConnectionState(),
         },
         aiProvider: aiProvider ? aiProvider.getActiveProviderName() : "deterministic-fallback",
+        ai: aiProvider ? aiProvider.getStatus() : { provider: "deterministic-fallback", configured: false, inCooldown: false },
         connectedClients: wsServer ? wsServer.getConnectedCount() : 0,
         demoMatchRunning: simulator ? simulator.isRunning("demo") : false,
         timestamp: new Date().toISOString(),

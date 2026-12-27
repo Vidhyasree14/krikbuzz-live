@@ -1,7 +1,9 @@
 /**
  * Asynchronous, non-blocking ball-by-ball commentary generator.
  * Grounded strictly in the current ball event and match snapshot.
- * If no external LLM key is configured, returns clearly labelled deterministic fallback text.
+ * Prevents duplicate AI calls per `(matchId, seq)`.
+ * If no external LLM key is configured or the API fails/rate-limits, returns
+ * clearly labelled deterministic fallback text.
  */
 
 function buildFallbackCommentary(ball) {
@@ -43,6 +45,7 @@ class CommentaryService {
     this.commentaryRepository = commentaryRepository;
     this.aiProvider = aiProvider;
     this.onCommentary = onCommentary;
+    this.inFlightKeys = new Set(); // `${matchId}:${seq}` to prevent duplicate AI calls
   }
 
   setOnCommentary(callback) {
@@ -53,17 +56,36 @@ class CommentaryService {
    * Fires asynchronously and never throws back into the live ball broadcast path.
    */
   queueCommentary(ballEvent, matchSnapshot) {
+    const key = `${ballEvent.matchId}:${ballEvent.seq}`;
+    if (this.inFlightKeys.has(key)) return;
+    this.inFlightKeys.add(key);
+
     setImmediate(() => {
-      this._generateAndEmit(ballEvent, matchSnapshot).catch((err) => {
-        console.error(
-          `[CommentaryService] Failed for match=${ballEvent.matchId} seq=${ballEvent.seq}:`,
-          err.message
-        );
-      });
+      this._generateAndEmit(ballEvent, matchSnapshot)
+        .catch((err) => {
+          console.error(
+            `[CommentaryService] Failed for match=${ballEvent.matchId} seq=${ballEvent.seq}:`,
+            err.message
+          );
+        })
+        .finally(() => {
+          this.inFlightKeys.delete(key);
+        });
     });
   }
 
   async _generateAndEmit(ballEvent, matchSnapshot) {
+    // Avoid duplicate generation if commentary for this exact delivery already exists in MongoDB.
+    if (typeof this.commentaryRepository.getBySeq === "function") {
+      const existing = await this.commentaryRepository.getBySeq(
+        ballEvent.matchId,
+        ballEvent.seq
+      );
+      if (existing) {
+        return existing;
+      }
+    }
+
     let text = "";
     let provider = "deterministic-fallback";
     let isFallback = true;
@@ -72,37 +94,45 @@ class CommentaryService {
     if (this.aiProvider.hasLiveAI()) {
       try {
         const systemPrompt =
-          "You are a concise cricket broadcaster. Write exactly 1-2 short sentences of commentary based ONLY on the JSON ball event provided. Do NOT invent player history, pitch speed, shot zones not present, or extra statistics.";
+          "You are a concise, energetic cricket broadcaster. Write exactly 1-2 short sentences of commentary grounded ONLY in the JSON delivery data provided. Mention the batter, bowler, delivery outcome/runs/wicket/extras, and current score naturally. Do NOT invent shot zones, ball speeds, crowd reactions, player history, or any statistic not present in the JSON.";
         const userPrompt = JSON.stringify({
           overs: ballEvent.overs,
           innings: ballEvent.innings,
           batter: ballEvent.batter,
+          nonStriker: ballEvent.nonStriker,
           bowler: ballEvent.bowler,
           outcome: ballEvent.outcomeKind,
+          eventLabel: ballEvent.eventLabel,
           runsOnBall: ballEvent.totalRunsOnBall,
           batRuns: ballEvent.batRuns,
           extraType: ballEvent.extraType,
+          extraRuns: ballEvent.extraRuns,
+          totalExtras: ballEvent.extras?.total ?? 0,
           isWicket: ballEvent.isWicket,
           wicketType: ballEvent.wicketType,
+          dismissedBatter: ballEvent.dismissedBatter,
           score: `${ballEvent.runs}/${ballEvent.wickets}`,
           battingTeam: ballEvent.battingTeamShort,
           bowlingTeam: ballEvent.bowlingTeamShort,
           currentRunRate: ballEvent.currentRunRate,
           target: ballEvent.target,
           requiredRuns: ballEvent.requiredRuns,
+          requiredRunRate: ballEvent.requiredRunRate,
           matchStatus: matchSnapshot?.status,
         });
 
         const result = await this.aiProvider.generateText({
           systemPrompt,
           userPrompt,
-          maxTokens: 90,
-          temperature: 0.3,
+          maxTokens: 120,
+          temperature: 0.35,
         });
         if (result && result.text) {
           text = result.text;
           provider = result.provider;
           isFallback = false;
+        } else {
+          text = buildFallbackCommentary(ballEvent);
         }
       } catch (err) {
         errorNote = `AI provider unavailable (${err.message}); showing fallback.`;
@@ -142,6 +172,10 @@ class CommentaryService {
   }
 
   async resetMatch(matchId) {
+    const prefix = `${matchId}:`;
+    for (const key of this.inFlightKeys) {
+      if (key.startsWith(prefix)) this.inFlightKeys.delete(key);
+    }
     await this.commentaryRepository.resetMatch(matchId);
   }
 }

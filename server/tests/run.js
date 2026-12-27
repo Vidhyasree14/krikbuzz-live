@@ -15,6 +15,10 @@ const {
 } = require("../services/cricketEngine");
 const { DEMO_MATCH_TEAMS } = require("../utils/constants");
 const { calculatePredictionScore } = require("../services/predictionService");
+const AIProvider = require("../services/aiProvider");
+const { CommentaryService } = require("../services/commentaryService");
+const AskMatchService = require("../services/askMatchService");
+const ModerationService = require("../services/moderationService");
 
 const TEST_URI = process.env.TEST_MONGODB_URI || process.env.MONGODB_URI || "";
 const TEST_DB_NAME = "krikbuzz_live_test";
@@ -505,3 +509,285 @@ describe(
     });
   }
 );
+
+describe("Gemini AI Integration (Mocked — zero quota consumed)", () => {
+  it("initializes Gemini provider and sends API key in x-goog-api-key header (never URL)", async () => {
+    let capturedUrl = "";
+    let capturedHeaders = null;
+    let capturedBody = null;
+
+    const provider = new AIProvider({
+      provider: "gemini",
+      geminiApiKey: "test-secret-key-do-not-leak",
+      geminiModel: "gemini-flash-latest",
+      fetchImpl: async (url, init) => {
+        capturedUrl = url;
+        capturedHeaders = init.headers;
+        capturedBody = JSON.parse(init.body);
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            candidates: [
+              {
+                content: {
+                  parts: [
+                    { text: "internal thinking...", thought: true },
+                    { text: "FOUR! Driven crisply for four runs." },
+                  ],
+                },
+              },
+            ],
+          }),
+        };
+      },
+    });
+
+    assert.equal(provider.getActiveProviderName(), "gemini:gemini-flash-latest");
+    assert.equal(provider.hasLiveAI(), true);
+    assert.equal(provider.isGeminiActive(), true);
+    assert.deepEqual(provider.getStatus(), {
+      provider: "gemini:gemini-flash-latest",
+      configured: true,
+      inCooldown: false,
+    });
+
+    const result = await provider.generateText({
+      systemPrompt: "Be concise.",
+      userPrompt: "Test ball",
+      maxTokens: 60,
+      temperature: 0.2,
+    });
+
+    assert.equal(result.text, "FOUR! Driven crisply for four runs.");
+    assert.equal(result.provider, "gemini:gemini-flash-latest");
+    assert.equal(result.isFallback, false);
+    assert.ok(!capturedUrl.includes("test-secret-key-do-not-leak"), "API key must not be in URL");
+    assert.equal(capturedHeaders["x-goog-api-key"], "test-secret-key-do-not-leak");
+    assert.equal(capturedBody.systemInstruction.parts[0].text, "Be concise.");
+  });
+
+  it("generates Gemini commentary asynchronously, persists it, and avoids duplicate API calls", async () => {
+    let calls = 0;
+    const savedMap = new Map();
+    const emitted = [];
+
+    const mockRepo = {
+      async getBySeq(matchId, seq) {
+        return savedMap.get(`${matchId}:${seq}`) || null;
+      },
+      async save(matchId, entry) {
+        savedMap.set(`${matchId}:${entry.seq}`, entry);
+        return entry;
+      },
+    };
+
+    const provider = new AIProvider({
+      provider: "gemini",
+      geminiApiKey: "fake-key",
+      geminiModel: "gemini-flash-latest",
+      fetchImpl: async () => {
+        calls += 1;
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            candidates: [
+              {
+                content: {
+                  parts: [
+                    {
+                      text: "Ritesh Kumar to Rohan Iyer: FOUR! MMV move to 4/0 in 0.1 overs.",
+                    },
+                  ],
+                },
+              },
+            ],
+          }),
+        };
+      },
+    });
+
+    const commentaryService = new CommentaryService(mockRepo, provider, (entry) => {
+      emitted.push(entry);
+    });
+
+    const ball = {
+      matchId: "demo",
+      seq: 1,
+      innings: 1,
+      over: 1,
+      ball: 1,
+      overs: "0.1",
+      batter: "Rohan Iyer",
+      nonStriker: "Kabir Malhotra",
+      bowler: "Ritesh Kumar",
+      outcomeKind: "four",
+      eventLabel: "4",
+      totalRunsOnBall: 4,
+      batRuns: 4,
+      extraType: null,
+      extraRuns: 0,
+      extras: { total: 0 },
+      isWicket: false,
+      wicketType: null,
+      dismissedBatter: null,
+      runs: 4,
+      wickets: 0,
+      battingTeamShort: "MMV",
+      bowlingTeamShort: "BLB",
+      currentRunRate: 24,
+      target: null,
+      requiredRuns: null,
+      requiredRunRate: null,
+    };
+
+    // Queue twice concurrently to verify duplicate guard
+    commentaryService.queueCommentary(ball, { status: "live" });
+    commentaryService.queueCommentary(ball, { status: "live" });
+    await waitFor(() => emitted.length === 1);
+
+    // Queue again after persisted
+    await commentaryService._generateAndEmit(ball, { status: "live" });
+
+    assert.equal(calls, 1);
+    assert.equal(emitted[0].isFallback, false);
+    assert.equal(emitted[0].provider, "gemini:gemini-flash-latest");
+    assert.ok(emitted[0].text.includes("Rohan Iyer"));
+  });
+
+  it("grounds Ask Match AI responses using Gemini and falls back cleanly on HTTP 429 cooldown", async () => {
+    const match = createMatchState({
+      id: "demo",
+      homeTeam: DEMO_MATCH_TEAMS.home,
+      awayTeam: DEMO_MATCH_TEAMS.away,
+      oversPerInnings: 4,
+    });
+    const res = applyDelivery(match, { kind: "six" });
+
+    const mockMatchRepo = {
+      async getMatch() {
+        return match;
+      },
+      async getRecentBalls() {
+        return [res.ballEvent];
+      },
+    };
+
+    let fetchCalls = 0;
+    const okProvider = new AIProvider({
+      provider: "gemini",
+      geminiApiKey: "fake-key",
+      geminiModel: "gemini-flash-latest",
+      fetchImpl: async () => {
+        fetchCalls += 1;
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            candidates: [
+              {
+                content: {
+                  parts: [
+                    { text: "MMV are 6/0 in 0.1 overs with a current run rate of 36.00." },
+                  ],
+                },
+              },
+            ],
+          }),
+        };
+      },
+    });
+
+    const askOk = new AskMatchService(mockMatchRepo, null, okProvider);
+    const okAns = await askOk.ask({ matchId: "demo", question: "What is the score?" });
+    assert.equal(okAns.isFallback, false);
+    assert.equal(okAns.provider, "gemini:gemini-flash-latest");
+    assert.ok(okAns.answer.includes("6/0"));
+    assert.equal(fetchCalls, 1);
+
+    // Rate limit (429) triggers cooldown and falls back safely without leaking key
+    let rlCalls = 0;
+    const rlProvider = new AIProvider({
+      provider: "gemini",
+      geminiApiKey: "super-secret-gemini-key",
+      geminiModel: "gemini-flash-latest",
+      cooldownMs: 30000,
+      fetchImpl: async () => {
+        rlCalls += 1;
+        return { ok: false, status: 429, headers: { get: () => null } };
+      },
+    });
+
+    const askRl = new AskMatchService(mockMatchRepo, null, rlProvider);
+    const fb1 = await askRl.ask({ matchId: "demo", question: "What is the current score?" });
+    assert.equal(fb1.isFallback, true);
+    assert.ok(fb1.answer.includes("6/0"));
+    assert.equal(rlProvider.isInCooldown(), true);
+    assert.equal(rlCalls, 1);
+
+    // Second call during cooldown skips HTTP request completely
+    const fb2 = await askRl.ask({ matchId: "demo", question: "What is the current run rate?" });
+    assert.equal(fb2.isFallback, true);
+    assert.equal(rlCalls, 1);
+  });
+
+  it("supports Gemini chat moderation with rule-first short-circuit and safe fallback on errors", async () => {
+    let geminiCalls = 0;
+    let mockReply = JSON.stringify({
+      flagged: true,
+      category: "harassment",
+      reason: "Personal attack directed at a fan.",
+    });
+    let shouldFail = false;
+
+    const provider = new AIProvider({
+      provider: "gemini",
+      geminiApiKey: "fake-key",
+      geminiModel: "gemini-flash-latest",
+      fetchImpl: async () => {
+        geminiCalls += 1;
+        if (shouldFail) {
+          return { ok: false, status: 500, headers: { get: () => null } };
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            candidates: [{ content: { parts: [{ text: mockReply }] } }],
+          }),
+        };
+      },
+    });
+
+    const moderation = new ModerationService({
+      provider: "gemini",
+      aiProvider: provider,
+    });
+
+    // 1. Obvious abuse caught by fast rule check — zero Gemini calls spent
+    const ruleBlock = await moderation.checkMessage("You are an idiot!");
+    assert.equal(ruleBlock.allowed, false);
+    assert.equal(ruleBlock.provider, "rule-based-fallback");
+    assert.equal(geminiCalls, 0);
+
+    // 2. Contextual abuse caught by Gemini JSON classifier
+    const geminiBlock = await moderation.checkMessage("Nobody likes you here, get out forever");
+    assert.equal(geminiBlock.allowed, false);
+    assert.equal(geminiBlock.provider, "gemini-moderation");
+    assert.equal(geminiCalls, 1);
+
+    // 3. Clean banter allowed by Gemini
+    mockReply = JSON.stringify({ flagged: false, category: null, reason: null });
+    const geminiAllow = await moderation.checkMessage("What a stunning cover drive!");
+    assert.equal(geminiAllow.allowed, true);
+    assert.equal(geminiAllow.provider, "gemini-moderation");
+    assert.equal(geminiCalls, 2);
+
+    // 4. API failure fails safely back to deterministic rules
+    shouldFail = true;
+    const safeFallback = await moderation.checkMessage("Great over by the bowler!");
+    assert.equal(safeFallback.allowed, true);
+    assert.equal(safeFallback.provider, "rule-based-fallback");
+  });
+});
