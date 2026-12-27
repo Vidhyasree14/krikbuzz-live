@@ -1,5 +1,13 @@
 # Krikbuzz Live — Real-Time Cricket Match Centre with AI
 
+**Live Demo:** https://krikbuzz-live-nine-ebon.vercel.app
+
+**Backend API:** https://krikbuzz-live-yxb2.onrender.com/api/health
+
+**GitHub Repository:** https://github.com/Vidhyasree14/krikbuzz-live
+
+A real-time cricket match centre featuring live score updates, ball-by-ball commentary, match predictions, leaderboard, live chat and AI-powered Ask Match.
+
 > **Challenge Submission (3-line summary)**
 > Krikbuzz Live is a real-time cricket match centre featuring sub-second ball-by-ball score streaming over raw WebSockets (`ws`) with monotonic sequence numbers and zero-loss ordered replay.
 > Fans compete via backend-enforced next-over run predictions with live leaderboard scoring, chat in a rate-limited room protected by pre-broadcast moderation (HTTP 422), and ask questions to a strictly grounded Match AI assistant.
